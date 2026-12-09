@@ -436,6 +436,28 @@ func (r *ResourceManager) UnarchiveExperiment(experimentId string) error {
 	return r.experimentStore.UnarchiveExperiment(experimentId)
 }
 
+// checkExperimentNotArchived returns a FailedPrecondition error if the
+// experiment is archived. ArchiveExperiment archives an experiment's runs and
+// disables its recurring runs, and UnarchiveRun refuses to restore a run in an
+// archived experiment; this keeps new runs and recurring runs out of it too.
+// An empty experiment ID is not checked.
+func (r *ResourceManager) checkExperimentNotArchived(experimentID string, action string) error {
+	if experimentID == "" {
+		return nil
+	}
+	experiment, err := r.GetExperiment(experimentID)
+	if err != nil {
+		return util.Wrapf(err, "Failed to %s due to experiment fetching error", action)
+	}
+	if experiment.StorageState.ToV2() == model.StorageStateArchived {
+		return util.NewFailedPreconditionError(
+			errors.New("Unarchive the experiment first to allow new runs or recurring runs in it"),
+			"Failed to %s as experiment %v is archived", action, experimentID,
+		)
+	}
+	return nil
+}
+
 // ListPipelines returns a list of pipelines.
 func (r *ResourceManager) ListPipelines(filterContext *model.FilterContext, opts *list.Options, tagFilters ...map[string]string) ([]*model.Pipeline, int, string, error) {
 	var resolvedTagFilters map[string]string
@@ -759,6 +781,14 @@ func (r *ResourceManager) CreateRun(ctx context.Context, run *model.Run) (*model
 				return nil, util.Wrap(err, "Failed to acknowledge a scheduled run due to service account authorization error")
 			}
 			return existing, nil
+		}
+	}
+	// Runs triggered by the ScheduledWorkflow controller are not checked here:
+	// a recurring run cannot be created or enabled in an archived experiment,
+	// and ArchiveExperiment disables existing ones before archiving.
+	if run.RecurringRunId == "" {
+		if err := r.checkExperimentNotArchived(run.ExperimentId, "create a run"); err != nil {
+			return nil, err
 		}
 	}
 	var err error
@@ -1894,6 +1924,9 @@ func (r *ResourceManager) fetchPipelineVersionFromPipelineSpec(pipelineSpec mode
 // Manifest's namespace gets overwritten with the job.Namespace if the later is non-empty.
 // Otherwise, job.Namespace gets overwritten by the manifest.
 func (r *ResourceManager) CreateJob(ctx context.Context, job *model.Job) (*model.Job, error) {
+	if err := r.checkExperimentNotArchived(job.ExperimentId, "create a recurring run"); err != nil {
+		return nil, err
+	}
 	scheduledWorkflow, err := r.prepareJobWorkflow(ctx, job)
 	if err != nil {
 		return nil, err
@@ -2077,6 +2110,9 @@ func (r *ResourceManager) ChangeJobMode(ctx context.Context, jobId string, enabl
 		k8sNamespace = common.GetPodNamespace()
 	}
 	if enable {
+		if err := r.checkExperimentNotArchived(job.ExperimentId, "enable a recurring run"); err != nil {
+			return err
+		}
 		scheduledWorkflow, err := r.getScheduledWorkflowClient(k8sNamespace).Get(ctx, job.K8SName, v1.GetOptions{})
 		if err != nil {
 			return util.NewInternalServerError(err, "Failed to enable recurring run %v. Check if the scheduled workflow exists", jobId)
